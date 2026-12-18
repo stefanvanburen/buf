@@ -79,10 +79,6 @@ func Serve(
 	curatedPluginVersionProvider CuratedPluginVersionProvider,
 	options ...ServeOption,
 ) (jsonrpc2.Conn, error) {
-	logger := container.Logger()
-	logger = logger.With(slog.String("buf_version", bufVersion))
-	logger.Info("starting LSP server")
-
 	// readCtx is cancelled when reading from the stream fails.
 	readCtx, readCancel := context.WithCancel(ctx)
 	conn := jsonrpc2.NewConn(newReadCancelStream(stream, readCancel), jsonrpc2.WithCodec(lspCodec{}))
@@ -98,12 +94,8 @@ func Serve(
 		connCancel()
 	}()
 	lsp := &lsp{
-		conn: conn,
-		// The ClientDispatcher does not log calls, so we wrap the connection to
-		// log them ourselves.
-		client:                       protocol.ClientDispatcher(&connWrapper{Conn: conn, logger: logger}),
+		conn:                         conn,
 		container:                    container,
-		logger:                       logger,
 		bufVersion:                   bufVersion,
 		controller:                   controller,
 		wasmRuntime:                  wasmRuntime,
@@ -117,6 +109,21 @@ func Serve(
 		graphProvider:                graphProvider,
 		curatedPluginVersionProvider: curatedPluginVersionProvider,
 	}
+	off := protocol.TraceValueOff
+	lsp.traceValue.Store(&off)
+	lsp.logger = slog.New(newTraceHandler(
+		container.Logger().Handler(),
+		&lsp.traceValue,
+		func(ctx context.Context, params *protocol.LogTraceParams) error {
+			// Sent on the bare connection: the connWrapper would log the
+			// notification, and that log would be traced in turn.
+			return conn.Notify(ctx, protocol.MethodLogTrace, params)
+		},
+	)).With(slog.String("buf_version", bufVersion))
+	lsp.logger.Info("starting LSP server")
+	// The ClientDispatcher does not log calls, so we wrap the connection to
+	// log them ourselves.
+	lsp.client = protocol.ClientDispatcher(&connWrapper{Conn: conn, logger: lsp.logger})
 	for _, option := range options {
 		option(lsp)
 	}
@@ -127,8 +134,6 @@ func Serve(
 	lsp.bufGenYAMLManager = newBufGenYAMLManager(lsp)
 	lsp.bufPolicyYAMLManager = newBufPolicyYAMLManager()
 	lsp.bufLockManager = newBufLockManager()
-	off := protocol.TraceValueOff
-	lsp.traceValue.Store(&off)
 
 	handler, err := lsp.newHandler()
 	if err != nil {
@@ -199,10 +204,6 @@ func (l *lsp) init(_ context.Context, params *protocol.InitializeParams) error {
 		return fmt.Errorf("called the %q method more than once", protocol.MethodInitialize)
 	}
 	l.initParams.Store(params)
-
-	// TODO: set up logging. We need to forward everything from server.logger through to
-	// the client, if tracing is turned on. The right way to do this is with an extra
-	// goroutine and some channels.
 
 	return nil
 }
