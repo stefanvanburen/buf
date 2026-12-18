@@ -33,6 +33,7 @@ import (
 	"github.com/bufbuild/buf/private/bufpkg/bufparse"
 	"github.com/bufbuild/buf/private/bufpkg/bufplugin"
 	"github.com/bufbuild/buf/private/bufpkg/bufpolicy"
+	"github.com/bufbuild/buf/private/pkg/dag"
 	"github.com/bufbuild/buf/private/pkg/git"
 	"github.com/bufbuild/buf/private/pkg/httpauth"
 	"github.com/bufbuild/buf/private/pkg/slogtestext"
@@ -64,8 +65,13 @@ func setupLSPServerForBufYAML(
 	bufYAMLPath string,
 	mkp bufmodule.ModuleKeyProvider,
 	cvp buflsp.CuratedPluginVersionProvider,
+	options ...bufYAMLTestOption,
 ) (jsonrpc2.Conn, uri.URI, *diagnosticsCapture) {
 	t.Helper()
+	testOptions := bufYAMLTestOptions{graphProvider: bufmodule.NopGraphProvider}
+	for _, option := range options {
+		option(&testOptions)
+	}
 
 	ctx := t.Context()
 
@@ -138,7 +144,7 @@ func setupLSPServerForBufYAML(
 		jsonrpc2.NewStream(serverConn),
 		queryExecutor,
 		moduleKeyProvider,
-		bufmodule.NopGraphProvider,
+		testOptions.graphProvider,
 		curatedPluginVersionProvider,
 	)
 	require.NoError(t, err)
@@ -1224,4 +1230,114 @@ func TestBufYAMLUnusedDeps(t *testing.T) {
 			})
 		})
 	}
+}
+
+// TestBufYAMLDepsMissingFromLock checks the error published for a dep that
+// buf.lock has no entry for, and that its quick fix updates buf.lock and
+// clears the error.
+func TestBufYAMLDepsMissingFromLock(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		// The quick fix writes buf.lock, so work on a copy of the fixture.
+		dirPath := t.TempDir()
+		require.NoError(t, os.CopyFS(dirPath, os.DirFS("testdata/buf_yaml/deps_missing_from_lock")))
+		mkp, err := bufmodule.NewStaticModuleKeyProvider([]bufmodule.ModuleKey{
+			mustNewModuleKey(t, "buf.build/bufbuild/protovalidate", "00000000-0000-0000-0000-000000000011"),
+			mustNewModuleKey(t, "buf.build/googleapis/googleapis", "00000000-0000-0000-0000-000000000022"),
+		})
+		require.NoError(t, err)
+		clientJSONConn, bufYAMLURI, capture := setupLSPServerForBufYAML(
+			t,
+			filepath.Join(dirPath, "buf.yaml"),
+			mkp,
+			nil,
+			withGraphProvider(flatGraphProvider{}),
+		)
+		ctx := t.Context()
+
+		diags := capture.wait(t, bufYAMLURI, func(p *protocol.PublishDiagnosticsParams) bool {
+			return len(p.Diagnostics) > 0
+		})
+		require.Len(t, diags.Diagnostics, 1)
+		diagnostic := diags.Diagnostics[0]
+		assert.Equal(t, protocol.Range{
+			Start: protocol.Position{Line: 3, Character: 4},
+			End:   protocol.Position{Line: 3, Character: 35},
+		}, diagnostic.Range)
+		assert.Equal(t, protocol.DiagnosticSeverityError, diagnostic.Severity)
+		assert.Equal(t, protocol.String(`buf.build/googleapis/googleapis is declared in deps but not present in buf.lock; run "buf dep update" to update the lock file`), diagnostic.Message)
+
+		var codeActions []protocol.CodeAction
+		_, err = clientJSONConn.Call(ctx, protocol.MethodTextDocumentCodeAction, &protocol.CodeActionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: bufYAMLURI},
+			Range:        diagnostic.Range,
+			Context: protocol.CodeActionContext{
+				Diagnostics: []protocol.Diagnostic{diagnostic},
+				Only:        []protocol.CodeActionKind{protocol.CodeActionKindQuickFix},
+			},
+		}, &codeActions)
+		require.NoError(t, err)
+		require.Len(t, codeActions, 1)
+		assert.Equal(t, "Run buf dep update", codeActions[0].Title)
+		assert.Equal(t, protocol.Command{
+			Title:     "Run buf dep update",
+			Command:   "buf.dep.updateAll",
+			Arguments: []protocol.LSPAny{newStringLSPAny(t, string(bufYAMLURI))},
+		}, codeActions[0].Command)
+
+		var result any
+		_, err = clientJSONConn.Call(ctx, protocol.MethodWorkspaceExecuteCommand, &protocol.ExecuteCommandParams{
+			Command:   codeActions[0].Command.Command,
+			Arguments: codeActions[0].Command.Arguments,
+		}, &result)
+		require.NoError(t, err)
+		bufLock, err := os.ReadFile(filepath.Join(dirPath, "buf.lock"))
+		require.NoError(t, err)
+		assert.Contains(t, string(bufLock), "name: buf.build/googleapis/googleapis")
+
+		// With buf.lock complete, the workspace loads, and neither dep is used.
+		diags = capture.wait(t, bufYAMLURI, func(p *protocol.PublishDiagnosticsParams) bool {
+			return len(p.Diagnostics) > 0 && p.Diagnostics[0].Severity == protocol.DiagnosticSeverityWarning
+		})
+		var messages []protocol.InlayHintTooltip
+		for _, diagnostic := range diags.Diagnostics {
+			messages = append(messages, diagnostic.Message)
+		}
+		assert.Equal(t, []protocol.InlayHintTooltip{
+			protocol.String("buf.build/bufbuild/protovalidate is declared in deps but is unused"),
+			protocol.String("buf.build/googleapis/googleapis is declared in deps but is unused"),
+		}, messages)
+	})
+}
+
+// bufYAMLTestOptions are the options for [setupLSPServerForBufYAML].
+type bufYAMLTestOptions struct {
+	graphProvider bufmodule.GraphProvider
+}
+
+// bufYAMLTestOption is an option for [setupLSPServerForBufYAML].
+type bufYAMLTestOption func(*bufYAMLTestOptions)
+
+// withGraphProvider sets the graph provider the server resolves transitive
+// deps with, in place of [bufmodule.NopGraphProvider].
+func withGraphProvider(graphProvider bufmodule.GraphProvider) bufYAMLTestOption {
+	return func(options *bufYAMLTestOptions) {
+		options.graphProvider = graphProvider
+	}
+}
+
+// flatGraphProvider is a [bufmodule.GraphProvider] for modules that have no
+// deps of their own.
+type flatGraphProvider struct{}
+
+func (flatGraphProvider) GetGraphForModuleKeys(
+	_ context.Context,
+	moduleKeys []bufmodule.ModuleKey,
+) (*dag.Graph[bufmodule.RegistryCommitID, bufmodule.ModuleKey], error) {
+	graph := dag.NewGraph[bufmodule.RegistryCommitID, bufmodule.ModuleKey](bufmodule.ModuleKeyToRegistryCommitID)
+	for _, moduleKey := range moduleKeys {
+		graph.AddNode(moduleKey)
+	}
+	return graph, nil
 }

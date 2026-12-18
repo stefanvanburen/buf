@@ -420,7 +420,7 @@ func (w *workspaceProvider) getWorkspaceForBucketAndModuleDirPathsV1Beta1OrV1(
 	}
 	if hadBufLock {
 		if missingFromLock := depsInYAMLMissingFromLock(v1WorkspaceTargeting.allConfiguredDepModuleRefs, lockModuleFullNames); len(missingFromLock) > 0 {
-			return nil, fmt.Errorf("%s declared in buf.yaml deps but not present in buf.lock; run \"buf dep update\" to update the lock file", xstrings.SliceToHumanStringQuoted(missingFromLock))
+			return nil, &DepsMissingFromLockError{ModuleFullNames: missingFromLock}
 		}
 	}
 	moduleSet, err := moduleSetBuilder.Build()
@@ -538,7 +538,7 @@ func (w *workspaceProvider) getWorkspaceForBucketBufYAMLV2(
 	}
 	if bufLockFile != nil {
 		if missingFromLock := depsInYAMLMissingFromLock(v2Targeting.bufYAMLFile.ConfiguredDepModuleRefs(), lockModuleFullNames); len(missingFromLock) > 0 {
-			return nil, fmt.Errorf("%s declared in buf.yaml deps but not present in buf.lock; run \"buf dep update\" to update the lock file", xstrings.SliceToHumanStringQuoted(missingFromLock))
+			return nil, &DepsMissingFromLockError{ModuleFullNames: missingFromLock}
 		}
 	}
 	moduleSet, err := moduleSetBuilder.Build()
@@ -599,6 +599,18 @@ func (w *workspaceProvider) getWorkspaceForBucketModuleSet(
 		configuredDepModuleRefs,
 		isV2,
 	), nil
+}
+
+// DepsMissingFromLockError is the error returned when building a workspace
+// whose buf.lock has no entry for some deps that its buf.yaml declares.
+type DepsMissingFromLockError struct {
+	// ModuleFullNames are the full names of the missing deps, sorted.
+	ModuleFullNames []string
+}
+
+// Error implements error.
+func (e *DepsMissingFromLockError) Error() string {
+	return fmt.Sprintf("%s declared in buf.yaml deps but not present in buf.lock; run \"buf dep update\" to update the lock file", xstrings.SliceToHumanStringQuoted(e.ModuleFullNames))
 }
 
 // depsInYAMLMissingFromLock returns the sorted list of module full name strings

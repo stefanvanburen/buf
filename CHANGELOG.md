@@ -9,6 +9,8 @@
 - Fix `buf lsp serve` not exiting on the LSP `exit` notification when the client keeps stdin open.
 - Add an LSP warning for `buf.yaml` deps that no file in the workspace uses, with a quick fix
   that removes the dep.
+- Add an LSP error on `buf.yaml` deps that `buf.lock` has no entry for, with a quick fix that runs
+  `buf dep update`.
 
 ## [v1.76.0] - 2026-12-03
 

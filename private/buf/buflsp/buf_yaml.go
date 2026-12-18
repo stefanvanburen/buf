@@ -19,9 +19,11 @@ package buflsp
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -88,10 +90,11 @@ type bufYAMLFile struct {
 	breakingIgnorePaths []bufYAMLIgnorePath // entries from breaking.ignore
 
 	// Diagnostics from different sources, merged when publishing.
-	// All three fields are guarded by bufYAMLManager.mu.
-	depDiagnostics       []protocol.Diagnostic
-	ignoreDiagnostics    []protocol.Diagnostic
-	unusedDepDiagnostics []protocol.Diagnostic
+	// All four fields are guarded by bufYAMLManager.mu.
+	depDiagnostics        []protocol.Diagnostic
+	ignoreDiagnostics     []protocol.Diagnostic
+	unusedDepDiagnostics  []protocol.Diagnostic
+	missingDepDiagnostics []protocol.Diagnostic
 }
 
 // bufYAMLDep is a single entry in the deps sequence with its source position.
@@ -179,10 +182,16 @@ func (m *bufYAMLManager) GetCodeLenses(fileURI uri.URI) []protocol.CodeLens {
 }
 
 // ExecuteUpdateAll runs buf dep update for all configured deps in the
-// workspace containing the given buf.yaml URI.
+// workspace containing the given buf.yaml URI, then checks the buf.yaml
+// against the updated buf.lock.
 func (m *bufYAMLManager) ExecuteUpdateAll(ctx context.Context, fileURI uri.URI) error {
 	dirPath := filepath.Dir(fileURI.FsPath())
-	return updateDeps(ctx, m.lsp, dirPath)
+	if err := updateDeps(ctx, m.lsp, dirPath); err != nil {
+		return err
+	}
+	// The workspace check reads buf.lock, which the update changed.
+	m.CheckWorkspace(fileURI)
+	return nil
 }
 
 // ExecuteCheckUpdates queries the BSR for the latest commit of each configured
@@ -320,7 +329,20 @@ func (m *bufYAMLManager) runWorkspaceChecks(
 	dirPath := filepath.Dir(fileURI.FsPath())
 	bufWorkspace, err := m.lsp.controller.GetWorkspace(ctx, dirPath)
 	if err != nil {
-		return fmt.Errorf("getting workspace: %w", err)
+		var missingErr *bufworkspace.DepsMissingFromLockError
+		if !errors.As(err, &missingErr) {
+			return fmt.Errorf("getting workspace: %w", err)
+		}
+		m.mu.Lock()
+		// The workspace did not load, so nothing can be said about the other checks.
+		if f, ok := m.uriToFile[fileURI]; ok {
+			f.ignoreDiagnostics = nil
+			f.unusedDepDiagnostics = nil
+			f.missingDepDiagnostics = bufYAMLMissingDepDiagnostics(deps, missingErr.ModuleFullNames)
+		}
+		m.mu.Unlock()
+		m.publishAllDiagnostics(ctx, fileURI)
+		return nil
 	}
 
 	// Collect workspace-relative paths of all proto files in target modules.
@@ -382,6 +404,7 @@ func (m *bufYAMLManager) runWorkspaceChecks(
 	if f, ok := m.uriToFile[fileURI]; ok {
 		f.ignoreDiagnostics = ignoreDiagnostics
 		f.unusedDepDiagnostics = unusedDepDiagnostics
+		f.missingDepDiagnostics = nil
 	}
 	m.mu.Unlock()
 	m.publishAllDiagnostics(ctx, fileURI)
@@ -424,8 +447,28 @@ func bufYAMLUnusedDepDiagnostics(bufWorkspace bufworkspace.Workspace, deps []buf
 	return diagnostics, nil
 }
 
-// publishAllDiagnostics merges dep update, ignore path and unused dep
-// diagnostics and publishes them.
+// bufYAMLMissingDepDiagnostics returns an error diagnostic for each of deps
+// whose module full name is in missingFullNames, the deps that buf.lock has no
+// entry for.
+func bufYAMLMissingDepDiagnostics(deps []bufYAMLDep, missingFullNames []string) []protocol.Diagnostic {
+	var diagnostics []protocol.Diagnostic
+	for _, dep := range deps {
+		ref, err := bufparse.ParseRef(dep.ref)
+		if err != nil || !slices.Contains(missingFullNames, ref.FullName().String()) {
+			continue
+		}
+		diagnostics = append(diagnostics, protocol.Diagnostic{
+			Range:    dep.depRange,
+			Severity: protocol.DiagnosticSeverityError,
+			Source:   protocol.NewOptional(serverName),
+			Message:  protocol.String(fmt.Sprintf(`%s is declared in deps but not present in buf.lock; run "buf dep update" to update the lock file`, ref.FullName())),
+		})
+	}
+	return diagnostics
+}
+
+// publishAllDiagnostics merges dep update, ignore path, unused dep and missing
+// dep diagnostics and publishes them.
 func (m *bufYAMLManager) publishAllDiagnostics(ctx context.Context, fileURI uri.URI) {
 	m.mu.Lock()
 	f, ok := m.uriToFile[fileURI]
@@ -434,10 +477,11 @@ func (m *bufYAMLManager) publishAllDiagnostics(ctx context.Context, fileURI uri.
 		publishDiagnostics(ctx, m.lsp.client, fileURI, nil)
 		return
 	}
-	all := make([]protocol.Diagnostic, 0, len(f.depDiagnostics)+len(f.ignoreDiagnostics)+len(f.unusedDepDiagnostics))
+	all := make([]protocol.Diagnostic, 0, len(f.depDiagnostics)+len(f.ignoreDiagnostics)+len(f.unusedDepDiagnostics)+len(f.missingDepDiagnostics))
 	all = append(all, f.depDiagnostics...)
 	all = append(all, f.ignoreDiagnostics...)
 	all = append(all, f.unusedDepDiagnostics...)
+	all = append(all, f.missingDepDiagnostics...)
 	m.mu.Unlock()
 	publishDiagnostics(ctx, m.lsp.client, fileURI, all)
 }
@@ -577,10 +621,12 @@ func moduleKeysWithTransitiveDeps(
 	return all, nil
 }
 
-// GetCodeActions returns a quick fix for each unused dep diagnostic that
-// overlaps actionRange and whose dep is an entry of a block sequence. The quick
-// fix deletes the dep's line from buf.yaml, and leaves buf.lock to `buf dep
-// prune`, which removes the deps that nothing uses, transitive ones included.
+// GetCodeActions returns a quick fix for each diagnostic on a dep that overlaps
+// actionRange. For a dep missing from buf.lock, the quick fix runs the
+// update-all command, as `buf dep update` does. For an unused dep that is an
+// entry of a block sequence, the quick fix deletes the dep's line from
+// buf.yaml, and leaves buf.lock to `buf dep prune`, which removes the deps
+// that nothing uses, transitive ones included.
 func (m *bufYAMLManager) GetCodeActions(fileURI uri.URI, actionRange protocol.Range) []protocol.CommandOrCodeAction {
 	normalized := normalizeURI(fileURI)
 	m.mu.Lock()
@@ -590,6 +636,22 @@ func (m *bufYAMLManager) GetCodeActions(fileURI uri.URI, actionRange protocol.Ra
 		return nil
 	}
 	var actions []protocol.CommandOrCodeAction
+	for _, diagnostic := range f.missingDepDiagnostics {
+		if !rangesOverlap(diagnostic.Range, actionRange) {
+			continue
+		}
+		actions = append(actions, &protocol.CodeAction{
+			Title:       "Run buf dep update",
+			Kind:        new(protocol.CodeActionKindQuickFix),
+			Diagnostics: []protocol.Diagnostic{diagnostic},
+			IsPreferred: new(true),
+			Command: protocol.Command{
+				Title:     "Run buf dep update",
+				Command:   commandUpdateAllDeps,
+				Arguments: []protocol.LSPAny{newStringLSPAny(string(fileURI))},
+			},
+		})
+	}
 	for _, diagnostic := range f.unusedDepDiagnostics {
 		if !rangesOverlap(diagnostic.Range, actionRange) {
 			continue
