@@ -836,6 +836,18 @@ func (s *server) getSymbol(
 	return file.SymbolAt(ctx, position)
 }
 
+// markdownDocumentation returns docs as Markdown completion documentation, or
+// nil if docs is empty.
+func markdownDocumentation(docs string) protocol.InlayHintTooltip {
+	if docs == "" {
+		return nil
+	}
+	return &protocol.MarkupContent{
+		Kind:  protocol.MarkupKindMarkdown,
+		Value: escapeMarkdownHTML(docs),
+	}
+}
+
 // escapeMarkdownHTML escapes the raw HTML in markdown so that clients show it
 // as text, leaving the rest of the Markdown, such as code and autolinks,
 // unchanged.

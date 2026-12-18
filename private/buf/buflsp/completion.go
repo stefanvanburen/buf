@@ -1137,7 +1137,7 @@ func typeReferencesToCompletionItems(
 					NewText: label,
 				},
 				Deprecated:          newOptionalNonZero(isDeprecated),
-				Documentation:       protocol.String(symbol.FormatDocs()),
+				Documentation:       markdownDocumentation(symbol.FormatDocs()),
 				AdditionalTextEdits: additionalTextEdits,
 			}) {
 				break
@@ -1196,7 +1196,7 @@ func optionToCompletionItems(
 					NewText: label,
 				},
 				Deprecated:    newOptionalNonZero(isDeprecated),
-				Documentation: protocol.String(irMemberDoc(member)),
+				Documentation: markdownDocumentation(irMemberDoc(member)),
 				Detail:        newOptionalNonZero(detail),
 			}
 			if !yield(item) {
@@ -1265,7 +1265,7 @@ func extensionToCompletionItems(
 						NewText: label,
 					},
 					Deprecated:    newOptionalNonZero(isDeprecated),
-					Documentation: protocol.String(irMemberDoc(extension)),
+					Documentation: markdownDocumentation(irMemberDoc(extension)),
 					Detail:        newOptionalNonZero(detail),
 				}
 				if !yield(item) {
@@ -1448,7 +1448,7 @@ func messageFieldCompletionItems(
 					NewText: newText,
 				},
 				Deprecated:    newOptionalNonZero(isDeprecated),
-				Documentation: protocol.String(irMemberDoc(member)),
+				Documentation: markdownDocumentation(irMemberDoc(member)),
 				Detail:        newOptionalNonZero(detail),
 			}
 			if !yield(item) {

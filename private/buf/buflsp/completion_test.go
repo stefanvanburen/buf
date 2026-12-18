@@ -16,6 +16,7 @@ package buflsp_test
 
 import (
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"buf.build/go/standard/xslices"
@@ -40,7 +41,10 @@ func TestCompletion(t *testing.T) {
 		character           uint32
 		expectedContains    []string
 		expectedNotContains []string
-		expectNoCompletions bool
+		// expectedMarkdownDocs maps item labels to text their Markdown
+		// documentation contains.
+		expectedMarkdownDocs map[string]string
+		expectNoCompletions  bool
 	}{
 		{
 			name:             "complete_builtin_toplevel",
@@ -102,6 +106,9 @@ func TestCompletion(t *testing.T) {
 			character:           4,  // After ".goo"
 			expectedContains:    []string{".google.protobuf.Timestamp", ".google.protobuf.Duration", ".google.protobuf.Any"},
 			expectedNotContains: []string{".example.v1.User", ".example.v1.GetUserRequest"},
+			expectedMarkdownDocs: map[string]string{
+				".google.protobuf.Timestamp": "A Timestamp represents a point in time",
+			},
 		},
 		{
 			name:             "complete_enum_number_basic",
@@ -159,6 +166,16 @@ func TestCompletion(t *testing.T) {
 			}
 			for _, notExpected := range tt.expectedNotContains {
 				assert.NotContains(t, labels, notExpected, "expected completion list to not contain %q", notExpected)
+			}
+			for label, wantDoc := range tt.expectedMarkdownDocs {
+				index := slices.IndexFunc(completionList.Items, func(item protocol.CompletionItem) bool {
+					return item.Label == label
+				})
+				require.NotEqual(t, -1, index, "item %q not found in completion list", label)
+				doc, ok := completionList.Items[index].Documentation.(*protocol.MarkupContent)
+				require.True(t, ok, "item %q: expected Markdown documentation, got %T", label, completionList.Items[index].Documentation)
+				assert.Equal(t, protocol.MarkupKindMarkdown, doc.Kind)
+				assert.Contains(t, doc.Value, wantDoc)
 			}
 		})
 	}

@@ -445,18 +445,11 @@ func celProtoFieldCompletionItems(irType ir.Type) []protocol.CompletionItem {
 			detail = string(fieldType.FullName())
 		}
 		_, isDeprecated := member.Deprecated().AsBool()
-		var documentation protocol.InlayHintTooltip
-		if doc := leadingDocComments(member.AST()); doc != "" {
-			documentation = &protocol.MarkupContent{
-				Kind:  protocol.MarkupKindMarkdown,
-				Value: doc,
-			}
-		}
 		items = append(items, protocol.CompletionItem{
 			Label:         member.Name(),
 			Kind:          protocol.CompletionItemKindField,
 			Detail:        newOptionalNonZero(detail),
-			Documentation: documentation,
+			Documentation: markdownDocumentation(leadingDocComments(member.AST())),
 			Deprecated:    newOptionalNonZero(isDeprecated),
 		})
 	}
