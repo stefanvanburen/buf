@@ -71,6 +71,22 @@ func TestDocumentLink(t *testing.T) {
 					targetType:  linkTargetTypeURL,
 					targetURL:   "https://example.com/status",
 				},
+				{
+					line:        14, // [the guide](https://example.com/guide) on line 15
+					startChar:   9,
+					endChar:     18,
+					description: "Markdown link text",
+					targetType:  linkTargetTypeURL,
+					targetURL:   "https://example.com/guide",
+				},
+				{
+					line:        19, // https://example.com/block on line 20
+					startChar:   18,
+					endChar:     43,
+					description: "block comment URL",
+					targetType:  linkTargetTypeURL,
+					targetURL:   "https://example.com/block",
+				},
 			},
 		},
 		{

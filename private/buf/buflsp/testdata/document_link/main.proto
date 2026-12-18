@@ -11,3 +11,11 @@ message Request {
   string id = 1;
   Status status = 2; // Field status - see https://example.com/status
 }
+
+// Read [the guide](https://example.com/guide) first.
+// Not a link: `https://example.com/code`.
+// ```
+// https://example.com/fenced
+// ```
+/* Block comment: https://example.com/block */
+message Links {}

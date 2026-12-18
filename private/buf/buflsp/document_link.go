@@ -15,12 +15,19 @@
 package buflsp
 
 import (
+	"cmp"
+	"slices"
+	"strings"
+
 	"github.com/bufbuild/buf/private/bufpkg/bufconnect"
 	"github.com/bufbuild/buf/private/bufpkg/bufmodule"
 	"github.com/bufbuild/buf/private/bufpkg/bufparse"
 	"github.com/bufbuild/protocompile/experimental/ast"
 	"github.com/bufbuild/protocompile/experimental/source"
 	"github.com/bufbuild/protocompile/experimental/token"
+	"github.com/yuin/goldmark"
+	mdast "github.com/yuin/goldmark/ast"
+	mdtext "github.com/yuin/goldmark/text"
 	"go.lsp.dev/protocol"
 	"go.lsp.dev/uri"
 )
@@ -136,37 +143,159 @@ func bsrURL(module bufmodule.Module, pathOrPackage string, anchor string, tabTyp
 	return url
 }
 
-// findURLLinksInComments extracts document links for https:// URLs found in comments.
+// findURLLinksInComments extracts document links from comments, parsed as
+// Markdown: the text of each Markdown link to an https:// URL, and each bare
+// https:// URL outside code and Markdown links.
 func (s *server) findURLLinksInComments(astFile *ast.File) []protocol.DocumentLink {
 	var links []protocol.DocumentLink
+	for _, block := range commentBlocks(astFile) {
+		links = append(links, s.commentBlockLinks(block)...)
+	}
+	return links
+}
 
-	for tok := range astFile.Stream().All() {
-		if tok.Kind() != token.Comment {
+// commentBlockLinks returns the document links in block, in order.
+func (s *server) commentBlockLinks(block commentBlock) []protocol.DocumentLink {
+	type link struct {
+		start, end int
+		url        string
+	}
+	var (
+		links []link
+		// skipped holds the ranges of block.text that are not searched for
+		// bare URLs.
+		skipped [][2]int
+	)
+	text := []byte(block.text)
+	_ = mdast.Walk(goldmark.DefaultParser().Parse(mdtext.NewReader(text)), func(node mdast.Node, entering bool) (mdast.WalkStatus, error) {
+		if !entering {
+			return mdast.WalkContinue, nil
+		}
+		switch node := node.(type) {
+		case *mdast.FencedCodeBlock, *mdast.CodeBlock:
+			lines := node.Lines()
+			if lines.Len() > 0 {
+				skipped = append(skipped, [2]int{lines.At(0).Start, lines.At(lines.Len() - 1).Stop})
+			}
+		case *mdast.CodeSpan:
+			if start, end, ok := markdownTextRange(node); ok {
+				skipped = append(skipped, [2]int{start, end})
+			}
+			return mdast.WalkSkipChildren, nil
+		case *mdast.Link:
+			start, end, ok := markdownTextRange(node)
+			if !ok {
+				return mdast.WalkSkipChildren, nil
+			}
+			url := string(node.Destination)
+			if strings.HasPrefix(url, "https://") {
+				links = append(links, link{start: start, end: end, url: url})
+			}
+			skipEnd := end
+			if i := strings.Index(block.text[end:], url); url != "" && i >= 0 {
+				skipEnd = end + i + len(url)
+			}
+			skipped = append(skipped, [2]int{start, skipEnd})
+			return mdast.WalkSkipChildren, nil
+		}
+		return mdast.WalkContinue, nil
+	})
+	for _, match := range s.httpsURLRegex.FindAllStringIndex(block.text, -1) {
+		if slices.ContainsFunc(skipped, func(r [2]int) bool { return match[0] < r[1] && r[0] < match[1] }) {
 			continue
 		}
+		links = append(links, link{start: match[0], end: match[1], url: block.text[match[0]:match[1]]})
+	}
+	slices.SortFunc(links, func(a, b link) int { return cmp.Compare(a.start, b.start) })
+	documentLinks := make([]protocol.DocumentLink, 0, len(links))
+	for _, link := range links {
+		documentLinks = append(documentLinks, protocol.DocumentLink{
+			Range:  reportSpanToProtocolRange(block.span(link.start, link.end)),
+			Target: new(uri.URI(link.url)),
+		})
+	}
+	return documentLinks
+}
 
-		commentSpan := tok.Span()
-		commentText := commentSpan.Text()
-
-		// Find all https:// URLs in this comment using the regex
-		matches := s.httpsURLRegex.FindAllStringIndex(commentText, -1)
-		for _, match := range matches {
-			urlStart := match[0]
-			urlEnd := match[1]
-
-			url := commentText[urlStart:urlEnd]
-			urlSpan := source.Span{
-				File:  commentSpan.File,
-				Start: commentSpan.Start + urlStart,
-				End:   commentSpan.Start + urlEnd,
+// markdownTextRange returns the range of the source text of the Markdown text
+// nodes under node.
+func markdownTextRange(node mdast.Node) (start, end int, ok bool) {
+	_ = mdast.Walk(node, func(child mdast.Node, entering bool) (mdast.WalkStatus, error) {
+		if text, isText := child.(*mdast.Text); isText && entering {
+			if !ok || text.Segment.Start < start {
+				start = text.Segment.Start
 			}
+			end = max(end, text.Segment.Stop)
+			ok = true
+		}
+		return mdast.WalkContinue, nil
+	})
+	return start, end, ok
+}
 
-			links = append(links, protocol.DocumentLink{
-				Range:  reportSpanToProtocolRange(urlSpan),
-				Target: new(uri.URI(url)),
-			})
+// commentBlock is the Markdown text of a block comment or of a run of line
+// comments on adjacent lines, without the comment delimiters.
+type commentBlock struct {
+	file *source.File
+	text string
+	// lines holds the offset of each line in text and in file.
+	lines []commentBlockLine
+}
+
+type commentBlockLine struct {
+	textStart, fileStart int
+}
+
+// span returns the span of file holding text[start:end].
+func (b commentBlock) span(start, end int) source.Span {
+	return source.Span{File: b.file, Start: b.fileOffset(start), End: b.fileOffset(end)}
+}
+
+func (b commentBlock) fileOffset(offset int) int {
+	i, found := slices.BinarySearchFunc(b.lines, offset, func(line commentBlockLine, offset int) int {
+		return cmp.Compare(line.textStart, offset)
+	})
+	if !found {
+		i--
+	}
+	return b.lines[i].fileStart + offset - b.lines[i].textStart
+}
+
+// commentBlocks returns the comment blocks of astFile.
+func commentBlocks(astFile *ast.File) []commentBlock {
+	var (
+		blocks []commentBlock
+		// open reports whether the last block is a run of line comments that
+		// the next line comment continues.
+		open     bool
+		newlines int
+	)
+	for tok := range astFile.Stream().All() {
+		switch tok.Kind() {
+		case token.Space:
+			newlines += strings.Count(tok.Text(), "\n")
+		case token.Comment:
+			span := tok.Span()
+			comment, isLine := strings.CutPrefix(tok.Text(), "//")
+			if !isLine {
+				comment = strings.TrimSuffix(strings.TrimPrefix(tok.Text(), "/*"), "*/")
+			}
+			content := strings.TrimRight(comment, "\r\n")
+			line := commentBlockLine{fileStart: span.Start + 2}
+			if isLine && open && newlines <= 1 {
+				block := &blocks[len(blocks)-1]
+				block.text += "\n"
+				line.textStart = len(block.text)
+				block.text += content
+				block.lines = append(block.lines, line)
+			} else {
+				blocks = append(blocks, commentBlock{file: span.File, text: content, lines: []commentBlockLine{line}})
+			}
+			open = isLine
+			newlines = strings.Count(comment, "\n")
+		default:
+			open = false
 		}
 	}
-
-	return links
+	return blocks
 }
