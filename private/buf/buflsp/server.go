@@ -230,7 +230,7 @@ func (s *server) DidOpen(
 	}
 	if isBufYAMLURI(params.TextDocument.URI) {
 		s.bufYAMLManager.Track(params.TextDocument.URI, params.TextDocument.Text)
-		s.bufYAMLManager.CheckIgnorePaths(params.TextDocument.URI)
+		s.bufYAMLManager.CheckWorkspace(params.TextDocument.URI)
 		return nil
 	}
 	if isBufGenYAMLURI(params.TextDocument.URI) {
@@ -272,7 +272,7 @@ func (s *server) DidChange(
 	text := wholeDocument.Text
 	if isBufYAMLURI(params.TextDocument.URI) {
 		s.bufYAMLManager.Track(params.TextDocument.URI, text)
-		s.bufYAMLManager.CheckIgnorePaths(params.TextDocument.URI)
+		s.bufYAMLManager.CheckWorkspace(params.TextDocument.URI)
 		return nil
 	}
 	if isBufGenYAMLURI(params.TextDocument.URI) {
@@ -654,11 +654,17 @@ func (s *server) DocumentHighlight(ctx context.Context, params *protocol.Documen
 
 // CodeAction is called when the client requests code actions for a given range.
 func (s *server) CodeAction(ctx context.Context, params *protocol.CodeActionParams) ([]protocol.CommandOrCodeAction, error) {
+	codeActionSet := xslices.ToStructMap(params.Context.Only)
+	if isBufYAMLURI(params.TextDocument.URI) {
+		if _, ok := codeActionSet[protocol.CodeActionKindQuickFix]; len(codeActionSet) == 0 || ok {
+			return s.bufYAMLManager.GetCodeActions(params.TextDocument.URI, params.Range), nil
+		}
+		return nil, nil
+	}
 	file := s.fileManager.Get(params.TextDocument.URI)
 	if file == nil {
 		return nil, nil
 	}
-	codeActionSet := xslices.ToStructMap(params.Context.Only)
 
 	var actions []protocol.CommandOrCodeAction
 	if _, ok := codeActionSet[protocol.CodeActionKindSourceOrganizeImports]; len(codeActionSet) == 0 || ok {

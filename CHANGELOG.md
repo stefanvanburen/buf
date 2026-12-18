@@ -7,6 +7,8 @@
 - Fix LSP completion of CEL comprehension variables over a map's keys or a `map()` result, and
   of the proto fields `seconds` and `nanos` on a CEL timestamp, which it offered.
 - Fix `buf lsp serve` not exiting on the LSP `exit` notification when the client keeps stdin open.
+- Add an LSP warning for `buf.yaml` deps that no file in the workspace uses, with a quick fix
+  that removes the dep.
 
 ## [v1.76.0] - 2026-12-03
 

@@ -1128,3 +1128,100 @@ func mustNewModuleKey(t *testing.T, fullNameStr, commitIDStr string) bufmodule.M
 	require.NoError(t, err)
 	return key
 }
+
+// TestBufYAMLUnusedDeps checks the warning published for a dep that no file
+// uses, and the quick fix that removes it.
+func TestBufYAMLUnusedDeps(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name string
+		dir  string
+		// expectedRange is the range of the unused dep's value.
+		expectedRange protocol.Range
+		// expectedEdits is the quick fix's edits to buf.yaml, or nil if no
+		// quick fix is offered.
+		expectedEdits []protocol.TextEdit
+	}{
+		{
+			name: "block sequence",
+			dir:  "unused_dep",
+			expectedRange: protocol.Range{
+				Start: protocol.Position{Line: 2, Character: 4},
+				End:   protocol.Position{Line: 2, Character: 36},
+			},
+			expectedEdits: []protocol.TextEdit{{
+				Range: protocol.Range{
+					Start: protocol.Position{Line: 2},
+					End:   protocol.Position{Line: 3},
+				},
+			}},
+		},
+		{
+			// A dep on a module in the workspace is used.
+			name: "only the unused dep among several",
+			dir:  "unused_dep_mixed",
+			expectedRange: protocol.Range{
+				Start: protocol.Position{Line: 7, Character: 4},
+				End:   protocol.Position{Line: 7, Character: 36},
+			},
+			expectedEdits: []protocol.TextEdit{{
+				Range: protocol.Range{
+					Start: protocol.Position{Line: 7},
+					End:   protocol.Position{Line: 8},
+				},
+			}},
+		},
+		{
+			// Deleting the dep's line would delete the deps key with it.
+			name: "flow sequence offers no quick fix",
+			dir:  "unused_dep_flow",
+			expectedRange: protocol.Range{
+				Start: protocol.Position{Line: 1, Character: 7},
+				End:   protocol.Position{Line: 1, Character: 39},
+			},
+		},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				absPath, err := filepath.Abs(filepath.Join("testdata/buf_yaml", testCase.dir, "buf.yaml"))
+				require.NoError(t, err)
+				clientJSONConn, bufYAMLURI, capture := setupLSPServerForBufYAML(t, absPath, nil, nil)
+
+				diags := capture.wait(t, bufYAMLURI, func(p *protocol.PublishDiagnosticsParams) bool {
+					return len(p.Diagnostics) > 0
+				})
+				require.Len(t, diags.Diagnostics, 1)
+				diagnostic := diags.Diagnostics[0]
+				assert.Equal(t, testCase.expectedRange, diagnostic.Range)
+				assert.Equal(t, protocol.DiagnosticSeverityWarning, diagnostic.Severity)
+				assert.Equal(t, protocol.NewOptional("buf-lsp"), diagnostic.Source)
+				assert.Equal(t, protocol.String("buf.build/bufbuild/protovalidate is declared in deps but is unused"), diagnostic.Message)
+				assert.Equal(t, []protocol.DiagnosticTag{protocol.DiagnosticTagUnnecessary}, diagnostic.Tags.Slice())
+
+				var codeActions []protocol.CodeAction
+				_, err = clientJSONConn.Call(t.Context(), protocol.MethodTextDocumentCodeAction, &protocol.CodeActionParams{
+					TextDocument: protocol.TextDocumentIdentifier{URI: bufYAMLURI},
+					Range:        diagnostic.Range,
+					Context: protocol.CodeActionContext{
+						Diagnostics: []protocol.Diagnostic{diagnostic},
+						Only:        []protocol.CodeActionKind{protocol.CodeActionKindQuickFix},
+					},
+				}, &codeActions)
+				require.NoError(t, err)
+				if testCase.expectedEdits == nil {
+					assert.Empty(t, codeActions)
+					return
+				}
+				require.Len(t, codeActions, 1)
+				action := codeActions[0]
+				assert.Equal(t, "Remove unused dep buf.build/bufbuild/protovalidate", action.Title)
+				assert.Equal(t, new(protocol.CodeActionKindQuickFix), action.Kind)
+				require.NotNil(t, action.Edit)
+				assert.Equal(t, map[uri.URI][]protocol.TextEdit{bufYAMLURI: testCase.expectedEdits}, action.Edit.Changes)
+			})
+		})
+	}
+}

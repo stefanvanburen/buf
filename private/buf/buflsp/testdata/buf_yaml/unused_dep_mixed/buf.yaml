@@ -1,0 +1,8 @@
+version: v2
+modules:
+  - path: local
+    name: buf.build/acme/local
+  - path: other
+deps:
+  - buf.build/acme/local
+  - buf.build/bufbuild/protovalidate

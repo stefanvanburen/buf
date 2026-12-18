@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"buf.build/go/standard/xlog/xslog"
+	"github.com/bufbuild/buf/private/buf/bufworkspace"
 	"github.com/bufbuild/buf/private/bufpkg/bufconfig"
 	"github.com/bufbuild/buf/private/bufpkg/bufmodule"
 	"github.com/bufbuild/buf/private/bufpkg/bufparse"
@@ -66,7 +67,7 @@ type bufYAMLManager struct {
 	// mu guards uriToFile and uriToCancel.
 	mu          sync.Mutex
 	uriToFile   map[uri.URI]*bufYAMLFile
-	uriToCancel map[uri.URI]context.CancelFunc // cancel funcs for in-flight CheckIgnorePaths goroutines
+	uriToCancel map[uri.URI]context.CancelFunc // cancel funcs for in-flight CheckWorkspace goroutines
 }
 
 func newBufYAMLManager(lsp *lsp) *bufYAMLManager {
@@ -87,9 +88,10 @@ type bufYAMLFile struct {
 	breakingIgnorePaths []bufYAMLIgnorePath // entries from breaking.ignore
 
 	// Diagnostics from different sources, merged when publishing.
-	// Both fields are guarded by bufYAMLManager.mu.
-	depDiagnostics    []protocol.Diagnostic
-	ignoreDiagnostics []protocol.Diagnostic
+	// All three fields are guarded by bufYAMLManager.mu.
+	depDiagnostics       []protocol.Diagnostic
+	ignoreDiagnostics    []protocol.Diagnostic
+	unusedDepDiagnostics []protocol.Diagnostic
 }
 
 // bufYAMLDep is a single entry in the deps sequence with its source position.
@@ -98,6 +100,9 @@ type bufYAMLDep struct {
 	ref string
 	// depRange is the range spanning the dep string value in the file.
 	depRange protocol.Range
+	// inBlockSequence reports whether the dep is an entry of a block sequence
+	// ("- ref" on its own line), which a quick fix can remove by deleting its line.
+	inBlockSequence bool
 }
 
 // isBufYAMLURI reports whether uri refers to a buf.yaml file.
@@ -273,14 +278,15 @@ func (m *bufYAMLManager) ExecuteCheckUpdates(ctx context.Context, fileURI uri.UR
 	return nil
 }
 
-// CheckIgnorePaths asynchronously validates lint.ignore and breaking.ignore paths
-// in the given buf.yaml against the actual files in the workspace. It publishes
-// a warning diagnostic for each path that does not match any file.
-func (m *bufYAMLManager) CheckIgnorePaths(fileURI uri.URI) {
+// CheckWorkspace asynchronously checks the given buf.yaml against its
+// workspace. It publishes a warning diagnostic for each lint.ignore or
+// breaking.ignore path that does not match any file, and for each dep that no
+// file in the workspace uses, directly or through another dep.
+func (m *bufYAMLManager) CheckWorkspace(fileURI uri.URI) {
 	normalized := normalizeURI(fileURI)
 	m.mu.Lock()
 	f, ok := m.uriToFile[normalized]
-	if !ok || (len(f.lintIgnorePaths) == 0 && len(f.breakingIgnorePaths) == 0) {
+	if !ok || (len(f.lintIgnorePaths) == 0 && len(f.breakingIgnorePaths) == 0 && len(f.deps) == 0) {
 		m.mu.Unlock()
 		return
 	}
@@ -289,13 +295,14 @@ func (m *bufYAMLManager) CheckIgnorePaths(fileURI uri.URI) {
 	}
 	lintIgnorePaths := f.lintIgnorePaths
 	breakingIgnorePaths := f.breakingIgnorePaths
+	deps := f.deps
 	ctx, cancel := context.WithTimeout(m.lsp.connCtx, bufYAMLCheckTimeout)
 	m.uriToCancel[normalized] = cancel
 	m.mu.Unlock()
 	go func() {
 		defer cancel()
-		if err := m.runIgnorePathChecks(ctx, normalized, lintIgnorePaths, breakingIgnorePaths); err != nil {
-			m.lsp.logger.WarnContext(ctx, "buf.yaml: ignore path check failed",
+		if err := m.runWorkspaceChecks(ctx, normalized, lintIgnorePaths, breakingIgnorePaths, deps); err != nil {
+			m.lsp.logger.WarnContext(ctx, "buf.yaml: workspace check failed",
 				slog.String("uri", string(normalized)),
 				xslog.ErrorAttr(err),
 			)
@@ -303,8 +310,13 @@ func (m *bufYAMLManager) CheckIgnorePaths(fileURI uri.URI) {
 	}()
 }
 
-// runIgnorePathChecks is the synchronous body of CheckIgnorePaths.
-func (m *bufYAMLManager) runIgnorePathChecks(ctx context.Context, fileURI uri.URI, lintIgnorePaths, breakingIgnorePaths []bufYAMLIgnorePath) error {
+// runWorkspaceChecks is the synchronous body of CheckWorkspace.
+func (m *bufYAMLManager) runWorkspaceChecks(
+	ctx context.Context,
+	fileURI uri.URI,
+	lintIgnorePaths, breakingIgnorePaths []bufYAMLIgnorePath,
+	deps []bufYAMLDep,
+) error {
 	dirPath := filepath.Dir(fileURI.FsPath())
 	bufWorkspace, err := m.lsp.controller.GetWorkspace(ctx, dirPath)
 	if err != nil {
@@ -364,16 +376,56 @@ func (m *bufYAMLManager) runIgnorePathChecks(ctx context.Context, fileURI uri.UR
 	checkIgnorePaths(lintIgnorePaths)
 	checkIgnorePaths(breakingIgnorePaths)
 
+	unusedDepDiagnostics, unusedErr := bufYAMLUnusedDepDiagnostics(bufWorkspace, deps)
+
 	m.mu.Lock()
 	if f, ok := m.uriToFile[fileURI]; ok {
 		f.ignoreDiagnostics = ignoreDiagnostics
+		f.unusedDepDiagnostics = unusedDepDiagnostics
 	}
 	m.mu.Unlock()
 	m.publishAllDiagnostics(ctx, fileURI)
-	return nil
+	return unusedErr
 }
 
-// publishAllDiagnostics merges dep and ignore diagnostics and publishes them.
+// bufYAMLUnusedDepDiagnostics returns a diagnostic for each of deps that no
+// module in the workspace uses, as `buf dep prune` reports them.
+func bufYAMLUnusedDepDiagnostics(bufWorkspace bufworkspace.Workspace, deps []bufYAMLDep) ([]protocol.Diagnostic, error) {
+	if len(deps) == 0 {
+		return nil, nil
+	}
+	malformedDeps, err := bufworkspace.MalformedDepsForWorkspace(bufWorkspace)
+	if err != nil {
+		return nil, fmt.Errorf("finding unused deps: %w", err)
+	}
+	unusedFullNames := make(map[string]struct{}, len(malformedDeps))
+	for _, malformedDep := range malformedDeps {
+		if malformedDep.Type() == bufworkspace.MalformedDepTypeUnused {
+			unusedFullNames[malformedDep.ModuleRef().FullName().String()] = struct{}{}
+		}
+	}
+	var diagnostics []protocol.Diagnostic
+	for _, dep := range deps {
+		ref, err := bufparse.ParseRef(dep.ref)
+		if err != nil {
+			continue
+		}
+		if _, unused := unusedFullNames[ref.FullName().String()]; !unused {
+			continue
+		}
+		diagnostics = append(diagnostics, protocol.Diagnostic{
+			Range:    dep.depRange,
+			Severity: protocol.DiagnosticSeverityWarning,
+			Source:   protocol.NewOptional(serverName),
+			Message:  protocol.String(fmt.Sprintf("%s is declared in deps but is unused", ref.FullName())),
+			Tags:     protocol.NewDiagnosticTags(protocol.DiagnosticTagUnnecessary),
+		})
+	}
+	return diagnostics, nil
+}
+
+// publishAllDiagnostics merges dep update, ignore path and unused dep
+// diagnostics and publishes them.
 func (m *bufYAMLManager) publishAllDiagnostics(ctx context.Context, fileURI uri.URI) {
 	m.mu.Lock()
 	f, ok := m.uriToFile[fileURI]
@@ -382,9 +434,10 @@ func (m *bufYAMLManager) publishAllDiagnostics(ctx context.Context, fileURI uri.
 		publishDiagnostics(ctx, m.lsp.client, fileURI, nil)
 		return
 	}
-	all := make([]protocol.Diagnostic, 0, len(f.depDiagnostics)+len(f.ignoreDiagnostics))
+	all := make([]protocol.Diagnostic, 0, len(f.depDiagnostics)+len(f.ignoreDiagnostics)+len(f.unusedDepDiagnostics))
 	all = append(all, f.depDiagnostics...)
 	all = append(all, f.ignoreDiagnostics...)
+	all = append(all, f.unusedDepDiagnostics...)
 	m.mu.Unlock()
 	publishDiagnostics(ctx, m.lsp.client, fileURI, all)
 }
@@ -524,6 +577,49 @@ func moduleKeysWithTransitiveDeps(
 	return all, nil
 }
 
+// GetCodeActions returns a quick fix for each unused dep diagnostic that
+// overlaps actionRange and whose dep is an entry of a block sequence. The quick
+// fix deletes the dep's line from buf.yaml, and leaves buf.lock to `buf dep
+// prune`, which removes the deps that nothing uses, transitive ones included.
+func (m *bufYAMLManager) GetCodeActions(fileURI uri.URI, actionRange protocol.Range) []protocol.CommandOrCodeAction {
+	normalized := normalizeURI(fileURI)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	f, ok := m.uriToFile[normalized]
+	if !ok {
+		return nil
+	}
+	var actions []protocol.CommandOrCodeAction
+	for _, diagnostic := range f.unusedDepDiagnostics {
+		if !rangesOverlap(diagnostic.Range, actionRange) {
+			continue
+		}
+		for _, dep := range f.deps {
+			if dep.depRange != diagnostic.Range || !dep.inBlockSequence {
+				continue
+			}
+			line := dep.depRange.Start.Line
+			actions = append(actions, &protocol.CodeAction{
+				Title:       fmt.Sprintf("Remove unused dep %s", dep.ref),
+				Kind:        new(protocol.CodeActionKindQuickFix),
+				Diagnostics: []protocol.Diagnostic{diagnostic},
+				IsPreferred: new(true),
+				Edit: &protocol.WorkspaceEdit{
+					Changes: map[uri.URI][]protocol.TextEdit{
+						fileURI: {{
+							Range: protocol.Range{
+								Start: protocol.Position{Line: line},
+								End:   protocol.Position{Line: line + 1},
+							},
+						}},
+					},
+				},
+			})
+		}
+	}
+	return actions
+}
+
 // GetDocumentLinks returns document links for all dep entries in the buf.yaml
 // file. If the dep has an explicit ref (e.g. "buf.build/acme/mod:v1.2.3"),
 // the link points to that specific label or commit on BSR. Otherwise it
@@ -603,14 +699,16 @@ func parseBufYAMLDeps(content []byte) (depsKeyLine uint32, deps []bufYAMLDep, do
 		if seqNode.Kind != yaml.SequenceNode {
 			return depsKeyLine, nil, &doc, nil
 		}
+		inBlockSequence := seqNode.Style&yaml.FlowStyle == 0
 		deps = make([]bufYAMLDep, 0, len(seqNode.Content))
 		for _, node := range seqNode.Content {
 			if node.Kind != yaml.ScalarNode {
 				continue
 			}
 			deps = append(deps, bufYAMLDep{
-				ref:      node.Value,
-				depRange: yamlNodeRange(node),
+				ref:             node.Value,
+				depRange:        yamlNodeRange(node),
+				inBlockSequence: inBlockSequence,
 			})
 		}
 		return depsKeyLine, deps, &doc, nil

@@ -48,7 +48,8 @@ deps:
 			wantDepsKeyLine: 1,
 			wantDeps: []bufYAMLDep{
 				{
-					ref: "buf.build/googleapis/googleapis",
+					ref:             "buf.build/googleapis/googleapis",
+					inBlockSequence: true,
 					depRange: protocol.Range{
 						Start: protocol.Position{Line: 2, Character: 4},
 						End:   protocol.Position{Line: 2, Character: 4 + uint32(len("buf.build/googleapis/googleapis"))},
@@ -66,14 +67,16 @@ deps:
 			wantDepsKeyLine: 1,
 			wantDeps: []bufYAMLDep{
 				{
-					ref: "buf.build/googleapis/googleapis",
+					ref:             "buf.build/googleapis/googleapis",
+					inBlockSequence: true,
 					depRange: protocol.Range{
 						Start: protocol.Position{Line: 2, Character: 4},
 						End:   protocol.Position{Line: 2, Character: 4 + uint32(len("buf.build/googleapis/googleapis"))},
 					},
 				},
 				{
-					ref: "buf.build/grpc/grpc:v1",
+					ref:             "buf.build/grpc/grpc:v1",
+					inBlockSequence: true,
 					depRange: protocol.Range{
 						Start: protocol.Position{Line: 3, Character: 4},
 						End:   protocol.Position{Line: 3, Character: 4 + uint32(len("buf.build/grpc/grpc:v1"))},
@@ -85,6 +88,20 @@ deps:
 			name:     "no-deps-key",
 			content:  "version: v2\nmodules:\n  - path: .\n",
 			wantDeps: nil,
+		},
+		{
+			name:            "v2-flow-deps",
+			content:         "version: v2\ndeps: [buf.build/grpc/grpc:v1]\n",
+			wantDepsKeyLine: 1,
+			wantDeps: []bufYAMLDep{
+				{
+					ref: "buf.build/grpc/grpc:v1",
+					depRange: protocol.Range{
+						Start: protocol.Position{Line: 1, Character: 7},
+						End:   protocol.Position{Line: 1, Character: 7 + uint32(len("buf.build/grpc/grpc:v1"))},
+					},
+				},
+			},
 		},
 		{
 			name:            "empty-deps",
