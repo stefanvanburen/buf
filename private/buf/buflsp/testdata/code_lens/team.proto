@@ -1,0 +1,10 @@
+syntax = "proto3";
+
+package codelens.v1;
+
+import "code_lens.proto";
+
+message Team {
+  repeated User users = 1;
+  Status status = 2;
+}

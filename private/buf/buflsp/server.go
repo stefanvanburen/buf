@@ -687,6 +687,9 @@ func (s *server) CodeLens(ctx context.Context, params *protocol.CodeLensParams) 
 	if isBufGenYAMLURI(params.TextDocument.URI) {
 		return s.bufGenYAMLManager.GetCodeLenses(params.TextDocument.URI), nil
 	}
+	if file := s.fileManager.Get(params.TextDocument.URI); file != nil {
+		return getReferenceCodeLenses(file), nil
+	}
 	return nil, nil
 }
 

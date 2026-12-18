@@ -1,0 +1,29 @@
+syntax = "proto3";
+
+package codelens.v1;
+
+import "google/protobuf/descriptor.proto";
+
+extend google.protobuf.MessageOptions {
+  string label = 50000;
+}
+
+enum Status {
+  STATUS_UNSPECIFIED = 0;
+}
+
+message User {
+  option (label) = "user";
+  Status status = 1;
+  Address address = 2;
+
+  message Address {
+    string city = 1;
+  }
+}
+
+message Unused {}
+
+service UserService {
+  rpc GetUser(User) returns (User);
+}
