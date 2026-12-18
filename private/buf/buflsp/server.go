@@ -31,6 +31,9 @@ import (
 	"github.com/bufbuild/protocompile/experimental/parser"
 	"github.com/bufbuild/protocompile/experimental/report"
 	"github.com/bufbuild/protocompile/experimental/source"
+	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/ast"
+	"github.com/yuin/goldmark/text"
 	"go.lsp.dev/protocol"
 	"go.lsp.dev/uri"
 	"mvdan.cc/xurls/v2"
@@ -479,9 +482,7 @@ func (s *server) Hover(
 		return nil, nil
 	}
 
-	// Escape < and > occurrences in the docs.
-	replacer := strings.NewReplacer("<", "&lt;", ">", "&gt;")
-	docs = replacer.Replace(docs)
+	docs = escapeMarkdownHTML(docs)
 
 	range_ := symbol.Range() // Need to spill this here because Hover.Range is a pointer.
 	return &protocol.Hover{
@@ -833,4 +834,40 @@ func (s *server) getSymbol(
 		return nil
 	}
 	return file.SymbolAt(ctx, position)
+}
+
+// escapeMarkdownHTML escapes the raw HTML in markdown so that clients show it
+// as text, leaving the rest of the Markdown, such as code and autolinks,
+// unchanged.
+func escapeMarkdownHTML(markdown string) string {
+	source := []byte(markdown)
+	var segments []text.Segment
+	_ = ast.Walk(goldmark.DefaultParser().Parse(text.NewReader(source)), func(node ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering {
+			return ast.WalkContinue, nil
+		}
+		switch node := node.(type) {
+		case *ast.HTMLBlock:
+			for i := range node.Lines().Len() {
+				segments = append(segments, node.Lines().At(i))
+			}
+			if node.HasClosure() {
+				segments = append(segments, node.ClosureLine)
+			}
+		case *ast.RawHTML:
+			for i := range node.Segments.Len() {
+				segments = append(segments, node.Segments.At(i))
+			}
+		}
+		return ast.WalkContinue, nil
+	})
+	var builder strings.Builder
+	var offset int
+	for _, segment := range segments {
+		builder.WriteString(markdown[offset:segment.Start])
+		builder.WriteString(strings.NewReplacer("<", "&lt;", ">", "&gt;").Replace(markdown[segment.Start:segment.Stop]))
+		offset = segment.Stop
+	}
+	builder.WriteString(markdown[offset:])
+	return builder.String()
 }
