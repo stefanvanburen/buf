@@ -507,6 +507,11 @@ func (s *server) Definition(
 	}
 	symbol := s.getSymbol(ctx, params.TextDocument.URI, params.Position)
 	if symbol == nil {
+		if file := s.fileManager.Get(params.TextDocument.URI); file != nil {
+			if loc := getCommentReferenceDefinition(file, params.Position); loc != nil {
+				return protocol.LocationSlice{*loc}, nil
+			}
+		}
 		return nil, nil
 	}
 	return protocol.LocationSlice{

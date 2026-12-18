@@ -6,16 +6,16 @@ import "types.proto";
 
 // Account represents a user account.
 message Account {
-  // The account ID.
+  // The account ID, not `[Person]`.
   string id = 1;
 
   // The account type.
   AccountType type = 2;
 
-  // The account owner.
+  // The account owner, a [Person].
   Person owner = 3;
 
-  // The account status.
+  // The account status, a [.definition.v1.Status].
   Status status = 4;
 
   // The creation timestamp.

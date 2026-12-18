@@ -156,18 +156,50 @@ func (s *server) findURLLinksInComments(astFile *ast.File) []protocol.DocumentLi
 
 // commentBlockLinks returns the document links in block, in order.
 func (s *server) commentBlockLinks(block commentBlock) []protocol.DocumentLink {
-	type link struct {
-		start, end int
-		url        string
+	markdown := parseCommentMarkdown(block.text)
+	links := markdown.links
+	for _, match := range s.httpsURLRegex.FindAllStringIndex(block.text, -1) {
+		if markdown.isSkipped(match[0], match[1]) {
+			continue
+		}
+		links = append(links, commentLink{start: match[0], end: match[1], url: block.text[match[0]:match[1]]})
 	}
-	var (
-		links []link
-		// skipped holds the ranges of block.text that are not searched for
-		// bare URLs.
-		skipped [][2]int
-	)
-	text := []byte(block.text)
-	_ = mdast.Walk(goldmark.DefaultParser().Parse(mdtext.NewReader(text)), func(node mdast.Node, entering bool) (mdast.WalkStatus, error) {
+	slices.SortFunc(links, func(a, b commentLink) int { return cmp.Compare(a.start, b.start) })
+	documentLinks := make([]protocol.DocumentLink, 0, len(links))
+	for _, link := range links {
+		documentLinks = append(documentLinks, protocol.DocumentLink{
+			Range:  reportSpanToProtocolRange(block.span(link.start, link.end)),
+			Target: new(uri.URI(link.url)),
+		})
+	}
+	return documentLinks
+}
+
+// commentMarkdown is what parsing a comment block as Markdown finds.
+type commentMarkdown struct {
+	// links holds the Markdown links to https:// URLs.
+	links []commentLink
+	// skipped holds the ranges of code and Markdown links, which are not
+	// searched for bare URLs or symbol references.
+	skipped [][2]int
+}
+
+// commentLink is a link from the text of a comment block: text[start:end]
+// links to url.
+type commentLink struct {
+	start, end int
+	url        string
+}
+
+// isSkipped reports whether text[start:end] overlaps code or a Markdown link.
+func (m commentMarkdown) isSkipped(start, end int) bool {
+	return slices.ContainsFunc(m.skipped, func(r [2]int) bool { return start < r[1] && r[0] < end })
+}
+
+// parseCommentMarkdown parses the text of a comment block as Markdown.
+func parseCommentMarkdown(text string) commentMarkdown {
+	var markdown commentMarkdown
+	_ = mdast.Walk(goldmark.DefaultParser().Parse(mdtext.NewReader([]byte(text))), func(node mdast.Node, entering bool) (mdast.WalkStatus, error) {
 		if !entering {
 			return mdast.WalkContinue, nil
 		}
@@ -175,11 +207,11 @@ func (s *server) commentBlockLinks(block commentBlock) []protocol.DocumentLink {
 		case *mdast.FencedCodeBlock, *mdast.CodeBlock:
 			lines := node.Lines()
 			if lines.Len() > 0 {
-				skipped = append(skipped, [2]int{lines.At(0).Start, lines.At(lines.Len() - 1).Stop})
+				markdown.skipped = append(markdown.skipped, [2]int{lines.At(0).Start, lines.At(lines.Len() - 1).Stop})
 			}
 		case *mdast.CodeSpan:
 			if start, end, ok := markdownTextRange(node); ok {
-				skipped = append(skipped, [2]int{start, end})
+				markdown.skipped = append(markdown.skipped, [2]int{start, end})
 			}
 			return mdast.WalkSkipChildren, nil
 		case *mdast.Link:
@@ -189,32 +221,18 @@ func (s *server) commentBlockLinks(block commentBlock) []protocol.DocumentLink {
 			}
 			url := string(node.Destination)
 			if strings.HasPrefix(url, "https://") {
-				links = append(links, link{start: start, end: end, url: url})
+				markdown.links = append(markdown.links, commentLink{start: start, end: end, url: url})
 			}
 			skipEnd := end
-			if i := strings.Index(block.text[end:], url); url != "" && i >= 0 {
+			if i := strings.Index(text[end:], url); url != "" && i >= 0 {
 				skipEnd = end + i + len(url)
 			}
-			skipped = append(skipped, [2]int{start, skipEnd})
+			markdown.skipped = append(markdown.skipped, [2]int{start, skipEnd})
 			return mdast.WalkSkipChildren, nil
 		}
 		return mdast.WalkContinue, nil
 	})
-	for _, match := range s.httpsURLRegex.FindAllStringIndex(block.text, -1) {
-		if slices.ContainsFunc(skipped, func(r [2]int) bool { return match[0] < r[1] && r[0] < match[1] }) {
-			continue
-		}
-		links = append(links, link{start: match[0], end: match[1], url: block.text[match[0]:match[1]]})
-	}
-	slices.SortFunc(links, func(a, b link) int { return cmp.Compare(a.start, b.start) })
-	documentLinks := make([]protocol.DocumentLink, 0, len(links))
-	for _, link := range links {
-		documentLinks = append(documentLinks, protocol.DocumentLink{
-			Range:  reportSpanToProtocolRange(block.span(link.start, link.end)),
-			Target: new(uri.URI(link.url)),
-		})
-	}
-	return documentLinks
+	return markdown
 }
 
 // markdownTextRange returns the range of the source text of the Markdown text
@@ -249,6 +267,21 @@ type commentBlockLine struct {
 // span returns the span of file holding text[start:end].
 func (b commentBlock) span(start, end int) source.Span {
 	return source.Span{File: b.file, Start: b.fileOffset(start), End: b.fileOffset(end)}
+}
+
+// textOffset returns the offset in b.text of fileOffset, or false if
+// fileOffset is not in b's text.
+func (b commentBlock) textOffset(fileOffset int) (int, bool) {
+	for i, line := range b.lines {
+		lineEnd := len(b.text)
+		if i+1 < len(b.lines) {
+			lineEnd = b.lines[i+1].textStart - 1
+		}
+		if fileOffset >= line.fileStart && fileOffset <= line.fileStart+lineEnd-line.textStart {
+			return line.textStart + fileOffset - line.fileStart, true
+		}
+	}
+	return 0, false
 }
 
 func (b commentBlock) fileOffset(offset int) int {

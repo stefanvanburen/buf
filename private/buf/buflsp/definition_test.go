@@ -60,6 +60,30 @@ func TestDefinition(t *testing.T) {
 			expectedDefCharMax: 16,
 		},
 		{
+			name:               "definition_of_comment_reference",
+			line:               14, // Line with "// The account owner, a [Person]."
+			character:          29, // On "Person"
+			expectedDefURI:     testURI,
+			expectedDefLine:    28, // message Person definition (line 29 in file)
+			expectedDefCharMin: 8,
+			expectedDefCharMax: 14,
+		},
+		{
+			name:               "definition_of_qualified_comment_reference_in_import",
+			line:               17, // Line with "// The account status, a [.definition.v1.Status]."
+			character:          44, // On "Status"
+			expectedDefURI:     typesURI,
+			expectedDefLine:    5, // enum Status definition (line 6 in types.proto)
+			expectedDefCharMin: 5,
+			expectedDefCharMax: 11,
+		},
+		{
+			name:               "no_definition_of_comment_reference_in_code_span",
+			line:               8,  // Line with "// The account ID, not `[Person]`."
+			character:          28, // On "Person"
+			expectNoDefinition: true,
+		},
+		{
 			name:               "definition_of_person_type_reference",
 			line:               15, // Line with "Person owner = 3;"
 			character:          2,  // On "Person" type
