@@ -5,6 +5,6 @@ package diagnostics.v1;
 import "google/protobuf/timestamp.proto";
 
 // timestamp is imported but not used - should trigger unused import diagnostic
-message TestMessage {
+message UnusedImport {
   string name = 1;
 }

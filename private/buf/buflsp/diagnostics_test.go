@@ -286,7 +286,7 @@ func TestDiagnostics(t *testing.T) {
 					},
 					Severity: protocol.DiagnosticSeverityError,
 					Source:   protocol.NewOptional("buf-lsp"),
-					Message:  protocol.String("cannot find `UnknownType` in this scope\nhelp: the full name of this scope is `diagnostics.v1.TestMessage`"),
+					Message:  protocol.String("cannot find `UnknownType` in this scope\nhelp: the full name of this scope is `diagnostics.v1.UnknownTypeField`"),
 				},
 			},
 		},
@@ -366,6 +366,38 @@ func TestDiagnostics(t *testing.T) {
 					Severity: protocol.DiagnosticSeverityError,
 					Source:   protocol.NewOptional("buf-lsp"),
 					Message:  protocol.String("use of synthetic map entry type\nhelp: despite having a user-visible symbol, map entry types cannot be used as field types"),
+				},
+			},
+		},
+		{
+			// a.proto and b.proto do not import each other, so only compiling the
+			// workspace together finds what they both declare.
+			name:      "symbol_declared_in_two_files",
+			protoFile: "testdata/diagnostics/duplicate_across_files/a.proto",
+			expectedDiagnostics: []protocol.Diagnostic{
+				{
+					Range: protocol.Range{
+						Start: protocol.Position{Line: 6, Character: 8},
+						End:   protocol.Position{Line: 6, Character: 11},
+					},
+					Severity: protocol.DiagnosticSeverityError,
+					Source:   protocol.NewOptional("buf-lsp"),
+					Message:  protocol.String("`Dup` declared multiple times\nhelp: symbol names must be unique across all files; for example, \"b.proto\" declares `dup.v1.Dup` but it is not directly imported"),
+				},
+			},
+		},
+		{
+			name:      "extension_number_used_in_two_files",
+			protoFile: "testdata/diagnostics/duplicate_across_files/b.proto",
+			expectedDiagnostics: []protocol.Diagnostic{
+				{
+					Range: protocol.Range{
+						Start: protocol.Position{Line: 9, Character: 22},
+						End:   protocol.Position{Line: 9, Character: 25},
+					},
+					Severity: protocol.DiagnosticSeverityError,
+					Source:   protocol.NewOptional("buf-lsp"),
+					Message:  protocol.String("field number `100` used more than once"),
 				},
 			},
 		},

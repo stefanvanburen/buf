@@ -5,6 +5,6 @@ package diagnostics.v1;
 // This import points to a file that doesn't exist - should trigger unresolved import diagnostic
 import "does/not/exist.proto";
 
-message TestMessage {
+message UnresolvedImport {
   string name = 1;
 }

@@ -7,6 +7,6 @@ enum Status {
   STATUS_UNSPECIFIED = 0;
 }
 
-message TestMessage {
+message EnumMapKey {
   map<Status, string> status_map = 1;
 }

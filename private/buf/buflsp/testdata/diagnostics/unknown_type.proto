@@ -3,6 +3,6 @@ syntax = "proto3";
 package diagnostics.v1;
 
 // A field referencing a type that doesn't exist
-message TestMessage {
+message UnknownTypeField {
   UnknownType field = 1;
 }

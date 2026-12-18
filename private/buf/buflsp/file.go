@@ -281,15 +281,7 @@ func (f *file) RefreshIR(ctx context.Context) {
 	}
 	f.lsp.queryExecutor.Evict(evictQueryKeys...)
 
-	queries := xslices.Map(files, func(file *file) incremental.Query[*ir.File] {
-		return file.queryIR()
-	})
-
-	results, diagnosticReport, err := incremental.Run(
-		ctx,
-		f.lsp.queryExecutor,
-		queries...,
-	)
+	irFiles, diagnosticReport, err := f.compileWorkspace(ctx, files)
 	if err != nil {
 		f.lsp.logger.Error(
 			"failed to parse IR for file",
@@ -301,7 +293,7 @@ func (f *file) RefreshIR(ctx context.Context) {
 	}
 
 	for i, file := range files {
-		file.ir = results[i].Value
+		file.ir = irFiles[i]
 		file.celTypesEnv = nil
 		if f != file {
 			// Update symbols for imports.
@@ -325,6 +317,50 @@ func (f *file) RefreshIR(ctx context.Context) {
 		slog.String("uri", f.uri.FsPath()),
 		slog.Int("count", len(f.diagnostics)),
 	)
+}
+
+// compileWorkspace compiles files, every file in the workspace, and returns
+// their IR in the same order.
+//
+// It compiles them together with the workspace's [queries.Link], which also
+// reports symbols and extension numbers declared in more than one file, as
+// buf build does. If the link fails, as it does when any one file cannot be
+// compiled, it compiles each file on its own, so that the others keep their
+// IR.
+func (f *file) compileWorkspace(ctx context.Context, files []*file) ([]*ir.File, *report.Report, error) {
+	if f.workspace.sourceWorkspace != nil {
+		linkResults, linkReport, err := incremental.Run(ctx, f.lsp.queryExecutor, f.workspace.linkQuery())
+		if err != nil {
+			return nil, nil, err
+		}
+		if linkResults[0].Fatal == nil {
+			pathToIR := make(map[string]*ir.File, len(files))
+			for i, path := range f.workspace.sourceWorkspace.Paths() {
+				pathToIR[path] = linkResults[0].Value[i]
+			}
+			return xslices.Map(files, func(file *file) *ir.File {
+				return pathToIR[file.objectInfo.Path()]
+			}), linkReport, nil
+		}
+		f.lsp.logger.DebugContext(
+			ctx, "linking workspace failed; compiling each file on its own",
+			slog.String("uri", string(f.uri)),
+			xslog.ErrorAttr(linkResults[0].Fatal),
+		)
+	}
+	results, diagnosticReport, err := incremental.Run(
+		ctx,
+		f.lsp.queryExecutor,
+		xslices.Map(files, func(file *file) incremental.Query[*ir.File] {
+			return file.queryIR()
+		})...,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	return xslices.Map(results, func(result incremental.Result[*ir.File]) *ir.File {
+		return result.Value
+	}), diagnosticReport, nil
 }
 
 // releaseWorkspace releases this file's lease on its workspace, if any. A

@@ -7,6 +7,8 @@
 - Fix LSP completion of CEL comprehension variables over a map's keys or a `map()` result, and
   of the proto fields `seconds` and `nanos` on a CEL timestamp, which it offered.
 - Fix `buf lsp serve` not exiting on the LSP `exit` notification when the client keeps stdin open.
+- Fix the LSP not reporting a symbol or extension number declared in two files that do not
+  import each other, which `buf build` rejects.
 
 ## [v1.76.0] - 2026-12-03
 

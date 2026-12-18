@@ -3,7 +3,7 @@ syntax = "proto3";
 package diagnostics.v1;
 
 // A valid proto file with no issues
-message TestMessage {
+message Valid {
   string name = 1;
   int32 age = 2;
 }

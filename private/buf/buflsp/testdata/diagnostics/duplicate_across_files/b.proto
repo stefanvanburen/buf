@@ -1,0 +1,11 @@
+syntax = "proto2";
+
+package dup.v1;
+
+import "base.proto";
+
+message Dup {}
+
+extend Base {
+  optional string b = 100;
+}

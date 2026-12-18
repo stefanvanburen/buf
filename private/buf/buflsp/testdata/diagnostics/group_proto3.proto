@@ -3,6 +3,6 @@ syntax = "proto3";
 package diagnostics.v1;
 
 // Using group syntax in proto3 is not supported
-message TestMessage {
+message GroupProto3 {
   group MyGroup = 1 {}
 }

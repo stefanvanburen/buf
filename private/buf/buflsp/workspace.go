@@ -21,6 +21,8 @@ import (
 	"io"
 	"iter"
 	"log/slog"
+	"maps"
+	"slices"
 
 	"buf.build/go/standard/xlog/xslog"
 	"github.com/bufbuild/buf/private/buf/bufctl"
@@ -29,6 +31,8 @@ import (
 	"github.com/bufbuild/buf/private/bufpkg/bufmodule"
 	"github.com/bufbuild/buf/private/pkg/normalpath"
 	"github.com/bufbuild/buf/private/pkg/storage"
+	"github.com/bufbuild/protocompile/experimental/incremental/queries"
+	"github.com/bufbuild/protocompile/experimental/source"
 	"go.lsp.dev/uri"
 )
 
@@ -135,7 +139,11 @@ type workspace struct {
 	workspace          bufworkspace.Workspace
 	fileNameToFileInfo map[string]bufmodule.FileInfo
 	pathToFile         map[string]*file
-	checkClient        bufcheck.Client
+	// sourceWorkspace holds the paths of pathToFile. It is replaced only when
+	// they change, because the [queries.Link] that compiles the workspace is
+	// cached by its identity.
+	sourceWorkspace source.Workspace
+	checkClient     bufcheck.Client
 }
 
 // Lease increments the reference count.
@@ -278,10 +286,12 @@ func (w *workspace) indexFiles(ctx context.Context) {
 	w.lsp.logger.Debug("workspace: index files", slog.String("path", w.workspaceURI.FsPath()))
 	previous := w.pathToFile
 	w.pathToFile = make(map[string]*file, len(previous))
+	pathsChanged := w.sourceWorkspace == nil
 
 	for fileInfo := range w.fileInfos(ctx) {
 		file, ok := previous[fileInfo.Path()]
 		if !ok {
+			pathsChanged = true
 			fileURI := FilePathToURI(fileInfo.LocalPath())
 			file = w.lsp.fileManager.Track(fileURI)
 			w.lsp.logger.Debug("workspace: index track file", slog.String("path", file.uri.FsPath()))
@@ -311,8 +321,26 @@ func (w *workspace) indexFiles(ctx context.Context) {
 	}
 	// Drop all unused files. It was deleted from the workspace.
 	for _, file := range previous {
+		pathsChanged = true
 		w.lsp.logger.Debug("workspace: index drop file", slog.String("path", file.uri.FsPath()))
 		file.Close(ctx)
+	}
+	if pathsChanged {
+		if w.sourceWorkspace != nil {
+			// The old query would otherwise stay cached: no file it read changed.
+			w.lsp.queryExecutor.Evict(w.linkQuery().Key())
+		}
+		w.sourceWorkspace = source.NewWorkspace(slices.Sorted(maps.Keys(w.pathToFile))...)
+	}
+}
+
+// linkQuery returns the [queries.Link] that compiles every file in the
+// workspace together.
+func (w *workspace) linkQuery() queries.Link {
+	return queries.Link{
+		Opener:    w.lsp.opener,
+		Session:   w.lsp.irSession,
+		Workspace: w.sourceWorkspace,
 	}
 }
 

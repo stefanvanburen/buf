@@ -1,0 +1,7 @@
+syntax = "proto2";
+
+package dup.v1;
+
+message Base {
+  extensions 100 to 200;
+}

@@ -2,6 +2,6 @@ package diagnostics.v1;
 
 syntax = "proto3";
 
-message TestMessage {
+message SyntaxNotFirst {
   string name = 1;
 }
